@@ -130,7 +130,6 @@ const (
 	esUppercase   = 0x0008
 	esAutoHScroll = 0x0080
 	lbsNoSel      = 0x4000
-	lbsNoIntegral = 0x0100
 	lbAddString   = 0x0180
 	lbResetCont   = 0x0184
 	bsDefPush     = 0x00000001
@@ -324,7 +323,7 @@ func (w *window) create() error {
 	// Text never reads "&" as a shortcut mark (a shop's name may have one),
 	// and a long word (a folder's path, a link) wraps instead of running off.
 	const label = ssNoPrefix | ssEditControl
-	const rows = wsBorder | wsVScroll | wsHScroll | lbsNoSel | lbsNoIntegral
+	const rows = wsBorder | wsVScroll | wsHScroll | lbsNoSel
 	// No positions here: layout places every control from its text's size.
 	for _, k := range []c{
 		{idStatus, "STATIC", "", label, true},
@@ -394,7 +393,7 @@ const (
 	margin    = 16
 	contentW  = clientW - 2*margin
 	rowH      = 28
-	printersH = 104
+	printersH = 112
 	jobsH     = 148
 )
 
@@ -445,6 +444,17 @@ func (w *window) layout() {
 		place(id, margin, contentW, h)
 		y += h + after
 	}
+	// A list keeps whole rows, so it may be a little shorter than asked:
+	// what follows goes under where it really ends.
+	rows := func(id, h int) {
+		place(id, margin, contentW, h)
+		var r rect
+		pGetWindowRect.Call(w.ctl[id], uintptr(unsafe.Pointer(&r)))
+		if got := int(r.Bottom - r.Top); got > 0 && got < h {
+			h = got
+		}
+		y += h + 8
+	}
 	button := func(id int) int {
 		wd, _ := w.measure(id, w.text(id), 0)
 		return min(contentW, max(90, wd+36))
@@ -455,8 +465,7 @@ func (w *window) layout() {
 		place(idPause, margin, button(idPause), rowH)
 		y += rowH + 20
 		words(idPrintersLbl, 6)
-		place(idPrinters, margin, contentW, printersH)
-		y += printersH + 8
+		rows(idPrinters, printersH)
 		find, add := button(idFind), button(idAdd)
 		place(idFind, margin, find, rowH)
 		place(idIP, margin+find+8, contentW-find-add-16, rowH)
@@ -464,8 +473,7 @@ func (w *window) layout() {
 		y += rowH + 8
 		words(idFindNote, 20)
 		words(idJobsLbl, 6)
-		place(idJobs, margin, contentW, jobsH)
-		y += jobsH + 8
+		rows(idJobs, jobsH)
 		words(idJobsNote, 20)
 		words(idStartup, 14)
 		place(idUnpair, margin, button(idUnpair), rowH)
