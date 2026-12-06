@@ -59,11 +59,15 @@ var (
 	pSetWindowPos             = user32.NewProc("SetWindowPos")
 	pGetWindowRect            = user32.NewProc("GetWindowRect")
 	pGetClientRect            = user32.NewProc("GetClientRect")
+	pGetDC                    = user32.NewProc("GetDC")
+	pReleaseDC                = user32.NewProc("ReleaseDC")
+	pDrawTextW                = user32.NewProc("DrawTextW")
 	pShellNotifyIconW         = shell32.NewProc("Shell_NotifyIconW")
 	pGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
 	pCreateMutexW             = kernel32.NewProc("CreateMutexW")
 	pGetCurrentPackageName    = kernel32.NewProc("GetCurrentPackageFullName")
 	pCreateFontW              = gdi32.NewProc("CreateFontW")
+	pSelectObject             = gdi32.NewProc("SelectObject")
 )
 
 const (
@@ -113,6 +117,16 @@ const (
 	wsTabStop     = 0x00010000
 	wsBorder      = 0x00800000
 	wsVScroll     = 0x00200000
+	wsHScroll     = 0x00100000
+	ssNoPrefix    = 0x0080
+	ssEditControl = 0x2000
+	lbSetHExtent  = 0x0194
+	dtWordBreak   = 0x0010
+	dtSingleLine  = 0x0020
+	dtCalcRect    = 0x0400
+	dtNoPrefix    = 0x0800
+	dtEditControl = 0x2000
+	colorBtnFace  = 15
 	esUppercase   = 0x0008
 	esAutoHScroll = 0x0080
 	lbsNoSel      = 0x4000
@@ -138,7 +152,6 @@ const (
 	mbIconInfo    = 0x40
 	idYes         = 6
 	idcArrow      = 32512
-	colorWindow   = 5
 )
 
 // Control ids.
@@ -218,11 +231,15 @@ type window struct {
 	font     uintptr
 	bold     uintptr
 	ctl      map[int]uintptr
-	appIcon  uintptr // the window's and taskbar's; never destroyed
+	isBold   map[int]bool // drawn in the heading font
+	shown    map[int]bool // which controls the view shows (the window may be hidden)
+	paired   bool         // which view shows
+	dirty    bool         // text or the view changed: lay it out again
+	appIcon  uintptr      // the window's and taskbar's; never destroyed
 	appSmall uintptr
 	icon     uintptr // the tray's, remade when its status dot changes
 	dot      string
-	paused   bool
+	paused   bool // printing is paused
 	mu       sync.Mutex
 	done     func() // the last background step's result, run on the UI thread
 	selftest string
@@ -246,7 +263,7 @@ func Run(a *app.App, show bool, selftest string) error {
 			return nil
 		}
 	}
-	w := &window{app: a, ctl: map[int]uintptr{}, selftest: selftest}
+	w := &window{app: a, ctl: map[int]uintptr{}, isBold: map[int]bool{}, shown: map[int]bool{}, selftest: selftest}
 	current = w
 	if err := w.create(); err != nil {
 		return err
@@ -284,13 +301,13 @@ func (w *window) create() error {
 	// taskbar with no icon at all.
 	w.appIcon, w.appSmall = makeIcon(32, nil), makeIcon(16, nil)
 	w.icon = makeIcon(32, nil)
-	wc := wndClassEx{WndProc: syscall.NewCallback(wndProc), Instance: inst, Cursor: cursor, Background: colorWindow + 1, ClassName: u16(className), Icon: w.appIcon, IconSm: w.appSmall}
+	wc := wndClassEx{WndProc: syscall.NewCallback(wndProc), Instance: inst, Cursor: cursor, Background: colorBtnFace + 1, ClassName: u16(className), Icon: w.appIcon, IconSm: w.appSmall}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
 		return fmt.Errorf("couldn't register the window: %v", err)
 	}
 	h, _, err := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16(className))), uintptr(unsafe.Pointer(u16("Stockpile Print Helper"))),
-		wsOverlapped|wsCaption|wsSysMenu|wsMinimizeBox, 200, 120, 520, 700, 0, 0, inst, 0)
+		wsOverlapped|wsCaption|wsSysMenu|wsMinimizeBox, 200, 80, 640, 700, 0, 0, inst, 0)
 	if h == 0 {
 		return fmt.Errorf("couldn't make the window: %v", err)
 	}
@@ -298,48 +315,49 @@ func (w *window) create() error {
 	w.font, _, _ = pCreateFontW.Call(uintptr(^uint32(16-1)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Segoe UI"))))
 	w.bold, _, _ = pCreateFontW.Call(uintptr(^uint32(18-1)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Segoe UI"))))
 	type c struct {
-		id         int
-		class      string
-		text       string
-		x, y, w, h int
-		style      uint32
-		bold       bool
+		id    int
+		class string
+		text  string
+		style uint32
+		bold  bool
 	}
+	// Text never reads "&" as a shortcut mark (a shop's name may have one),
+	// and a long word (a folder's path, a link) wraps instead of running off.
+	const label = ssNoPrefix | ssEditControl
+	const rows = wsBorder | wsVScroll | wsHScroll | lbsNoSel | lbsNoIntegral
+	// No positions here: layout places every control from its text's size.
 	for _, k := range []c{
-		// Heights fit the text: a line of this font is about 21 px, so a box
-		// is 22 px (one line), 46 (two) or 68 (three). Too short a box cuts
-		// off the last line of wrapped text. idMsg and idFooter move with the
-		// view (fit).
-		{idStatus, "STATIC", "", 16, 12, 470, 22, 0, true},
-		{idStatusSub, "STATIC", "", 16, 38, 470, 46, 0, false},
-		{idPairTitle, "STATIC", "Pair this computer with your shop", 16, 96, 470, 22, 0, true},
-		{idPairHelp, "STATIC", "In Stockpile, go to Settings › Printing and click Get a pairing code. Type the code here.", 16, 122, 470, 46, 0, false},
-		{idCode, "EDIT", "", 16, 174, 200, 26, wsBorder | wsTabStop | esUppercase | esAutoHScroll, false},
-		{idPair, "BUTTON", "Pair", 226, 173, 90, 28, wsTabStop | bsDefPush, false},
-		{idPairNote, "STATIC", "Until it's paired, this helper doesn't connect to anything.", 16, 210, 470, 46, 0, false},
-		{idPause, "BUTTON", "Pause printing", 16, 96, 150, 28, wsTabStop, false},
-		{idPrintersLbl, "STATIC", "PRINTERS THIS HELPER CAN USE", 16, 136, 470, 18, 0, true},
-		{idPrinters, "LISTBOX", "", 16, 158, 470, 88, wsBorder | wsVScroll | lbsNoSel | lbsNoIntegral, false},
-		{idFind, "BUTTON", "Find printers on the network", 16, 252, 210, 26, wsTabStop, false},
-		{idIP, "EDIT", "", 236, 253, 150, 24, wsBorder | wsTabStop | esAutoHScroll, false},
-		{idAdd, "BUTTON", "Add by IP", 392, 252, 94, 26, wsTabStop, false},
-		{idFindNote, "STATIC", "Printers installed in Windows show up by themselves. Find looks on your network only when you click it. Add by IP: your own network only (10.x, 172.16–31.x, 192.168.x).", 16, 284, 470, 68, 0, false},
-		{idJobsLbl, "STATIC", "RECENT JOBS", 16, 362, 470, 18, 0, true},
-		{idJobs, "LISTBOX", "", 16, 384, 470, 100, wsBorder | wsVScroll | lbsNoSel | lbsNoIntegral, false},
-		{idJobsNote, "STATIC", "The helper keeps no copy of any document. Only this list is kept (7 days).", 16, 490, 470, 46, 0, false},
-		{idStartup, "STATIC", startupNote(), 16, 542, 470, 68, 0, false},
-		{idUnpair, "BUTTON", "Unpair", 16, 616, 200, 28, wsTabStop, false},
-		{idFooter, "STATIC", "", 16, 690, 470, 68, 0, false},
-		{idMsg, "STATIC", "", 226, 616, 260, 68, 0, false},
+		{idStatus, "STATIC", "", label, true},
+		{idStatusSub, "STATIC", "", label, false},
+		{idPairTitle, "STATIC", "Pair this computer with your shop", label, true},
+		{idPairHelp, "STATIC", "In Stockpile, go to Settings › Printing and click Get a pairing code. Type the code here.", label, false},
+		{idCode, "EDIT", "", wsBorder | wsTabStop | esUppercase | esAutoHScroll, false},
+		{idPair, "BUTTON", "Pair", wsTabStop | bsDefPush, false},
+		{idPairNote, "STATIC", "Until it's paired, this helper doesn't connect to anything.", label, false},
+		{idPause, "BUTTON", "Pause printing", wsTabStop, false},
+		{idPrintersLbl, "STATIC", "Printers this helper can use", label, true},
+		{idPrinters, "LISTBOX", "", rows, false},
+		{idFind, "BUTTON", "Find printers on the network", wsTabStop, false},
+		{idIP, "EDIT", "", wsBorder | wsTabStop | esAutoHScroll, false},
+		{idAdd, "BUTTON", "Add by IP", wsTabStop, false},
+		{idFindNote, "STATIC", "Printers installed in Windows show up by themselves. Find looks on your network only when you click it. Add by IP: your own network only (10.x, 172.16–31.x, 192.168.x).", label, false},
+		{idJobsLbl, "STATIC", "Recent jobs", label, true},
+		{idJobs, "LISTBOX", "", rows, false},
+		{idJobsNote, "STATIC", "The helper keeps no copy of any document. Only this list is kept (7 days).", label, false},
+		{idStartup, "STATIC", startupNote(), label, false},
+		{idUnpair, "BUTTON", "Unpair", wsTabStop, false},
+		{idFooter, "STATIC", "", label, false},
+		{idMsg, "STATIC", "", label, false},
 	} {
 		h, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16(k.class))), uintptr(unsafe.Pointer(u16(k.text))),
-			uintptr(wsChild|k.style), uintptr(k.x), uintptr(k.y), uintptr(k.w), uintptr(k.h), w.hwnd, uintptr(k.id), inst, 0)
+			uintptr(wsChild|k.style), 0, 0, 10, 10, w.hwnd, uintptr(k.id), inst, 0)
 		f := w.font
 		if k.bold {
 			f = w.bold
 		}
 		pSendMessageW.Call(h, wmSetFont, f, 1)
 		w.ctl[k.id] = h
+		w.isBold[k.id] = k.bold
 	}
 	pSetTimer.Call(w.hwnd, 1, 1000, 0)
 	w.tray(nimAdd)
@@ -369,27 +387,113 @@ func startupNote() string {
 	return "To start it when you sign in, put a shortcut to it in your Startup folder (Win+R, then shell:startup). For updates, download the newest release."
 }
 
-// fit puts the message and footer lines under the view that shows (not
-// paired: the pairing steps; paired: printers and jobs) and sizes the
-// window to it, so neither view leaves a gap or cuts anything off.
-func (w *window) fit(paired bool) {
-	msg, foot, client := [4]int{16, 262, 470, 46}, [4]int{16, 316, 470, 68}, 396
-	if paired {
-		msg, foot, client = [4]int{226, 616, 260, 68}, [4]int{16, 690, 470, 68}, 770
+// The window's inside: its width, the space at its edges, and how tall a
+// button, a typing box and each list are.
+const (
+	clientW   = 620
+	margin    = 16
+	contentW  = clientW - 2*margin
+	rowH      = 28
+	printersH = 104
+	jobsH     = 148
+)
+
+// measure is the size a control's text takes in its own font: wrapped to
+// width, or on one line when width is 0.
+func (w *window) measure(id int, text string, width int) (int, int) {
+	font := w.font
+	if w.isBold[id] {
+		font = w.bold
 	}
-	for id, r := range map[int][4]int{idMsg: msg, idFooter: foot} {
-		pSetWindowPos.Call(w.ctl[id], 0, uintptr(r[0]), uintptr(r[1]), uintptr(r[2]), uintptr(r[3]), swpNoZOrder|swpNoActivate)
+	hdc, _, _ := pGetDC.Call(w.hwnd)
+	if hdc == 0 {
+		return width, 22
 	}
+	defer pReleaseDC.Call(w.hwnd, hdc)
+	old, _, _ := pSelectObject.Call(hdc, font)
+	defer pSelectObject.Call(hdc, old)
+	r := rect{Right: int32(width)}
+	flags := uintptr(dtCalcRect | dtNoPrefix)
+	if width > 0 {
+		flags |= dtWordBreak | dtEditControl
+	} else {
+		flags |= dtSingleLine
+	}
+	t, _ := syscall.UTF16FromString(text)
+	pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&t[0])), uintptr(len(t)-1), uintptr(unsafe.Pointer(&r)), flags)
+	return int(r.Right - r.Left), int(r.Bottom - r.Top)
+}
+
+// layout places every control of the view that shows (not paired: the
+// pairing steps; paired: printers and jobs) top to bottom, each line of text
+// as tall as its words need at this width and each button as wide as its
+// words, then sizes the window to the result. Nothing has a fixed place, so
+// a long shop name, folder or message wraps and pushes the rest down instead
+// of being cut off or drawn over.
+func (w *window) layout() {
+	w.dirty = false
+	y := 14
+	place := func(id, x, wd, h int) {
+		pSetWindowPos.Call(w.ctl[id], 0, uintptr(x), uintptr(y), uintptr(wd), uintptr(h), swpNoZOrder|swpNoActivate)
+	}
+	words := func(id, after int) {
+		t := w.text(id)
+		if !w.shown[id] || t == "" {
+			return
+		}
+		_, h := w.measure(id, t, contentW)
+		place(id, margin, contentW, h)
+		y += h + after
+	}
+	button := func(id int) int {
+		wd, _ := w.measure(id, w.text(id), 0)
+		return min(contentW, max(90, wd+36))
+	}
+	words(idStatus, 4)
+	words(idStatusSub, 14)
+	if w.paired {
+		place(idPause, margin, button(idPause), rowH)
+		y += rowH + 20
+		words(idPrintersLbl, 6)
+		place(idPrinters, margin, contentW, printersH)
+		y += printersH + 8
+		find, add := button(idFind), button(idAdd)
+		place(idFind, margin, find, rowH)
+		place(idIP, margin+find+8, contentW-find-add-16, rowH)
+		place(idAdd, margin+contentW-add, add, rowH)
+		y += rowH + 8
+		words(idFindNote, 20)
+		words(idJobsLbl, 6)
+		place(idJobs, margin, contentW, jobsH)
+		y += jobsH + 8
+		words(idJobsNote, 20)
+		words(idStartup, 14)
+		place(idUnpair, margin, button(idUnpair), rowH)
+		y += rowH + 8
+	} else {
+		words(idPairTitle, 4)
+		words(idPairHelp, 10)
+		place(idCode, margin, 200, rowH)
+		place(idPair, margin+208, button(idPair), rowH)
+		y += rowH + 10
+		words(idPairNote, 8)
+	}
+	words(idMsg, 8)
+	y += 12
+	words(idFooter, 0)
+	y += 16
 	var wr, cr rect
 	pGetWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&wr)))
 	pGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&cr)))
-	frame := (wr.Bottom - wr.Top) - (cr.Bottom - cr.Top)
-	pSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(wr.Right-wr.Left), uintptr(int32(client)+frame), swpNoMove|swpNoZOrder|swpNoActivate)
+	frameW := (wr.Right - wr.Left) - (cr.Right - cr.Left)
+	frameH := (wr.Bottom - wr.Top) - (cr.Bottom - cr.Top)
+	pSetWindowPos.Call(w.hwnd, 0, 0, 0, uintptr(int32(clientW)+frameW), uintptr(int32(y)+frameH), swpNoMove|swpNoZOrder|swpNoActivate)
 }
 
 func (w *window) set(id int, text string) {
 	if h := w.ctl[id]; h != 0 {
 		pSetWindowTextW.Call(h, uintptr(unsafe.Pointer(u16(text))))
+		w.dirty = true
 	}
 }
 
@@ -408,6 +512,10 @@ func (w *window) visible(on bool, ids ...int) {
 	}
 	for _, id := range ids {
 		pShowWindow.Call(w.ctl[id], cmd)
+		if w.shown[id] != on {
+			w.shown[id] = on
+			w.dirty = true
+		}
 	}
 }
 
@@ -424,9 +532,15 @@ func (w *window) enable(on bool, ids ...int) {
 func (w *window) list(id int, rows []string) {
 	h := w.ctl[id]
 	pSendMessageW.Call(h, lbResetCont, 0, 0)
+	widest := 0
 	for _, r := range rows {
 		pSendMessageW.Call(h, lbAddString, 0, uintptr(unsafe.Pointer(u16(r))))
+		if wd, _ := w.measure(id, r, 0); wd > widest {
+			widest = wd
+		}
 	}
+	// A row longer than the list scrolls sideways instead of being cut off.
+	pSendMessageW.Call(h, lbSetHExtent, uintptr(widest+12), 0)
 }
 
 func (w *window) show() {
@@ -440,8 +554,16 @@ var statusWords = map[string]string{"ready": "Ready", "paper_out": "Out of paper
 var connWords = map[string]string{"windows-usb": "Windows printer (USB)", "windows-network": "Windows printer (network)", "windows": "Windows printer", "network-raw": "Network label printer (raw)", "file": "File printer (development build)"}
 var stateWords = map[string]string{"printed": "printed", "sent": "sent to the printer", "failed": "didn't print", "uncertain": "may have printed", "not_received": "didn't print", "taking": "taking…", "received": "printing…", "printing": "printing…"}
 
-// refresh redraws from the app's view (once a second, and after each step).
+// refresh redraws from the app's view (once a second, and after each step)
+// and lays the window out again when anything on it changed.
 func (w *window) refresh() {
+	w.redraw()
+	if w.dirty {
+		w.layout()
+	}
+}
+
+func (w *window) redraw() {
 	v := w.app.View(context.Background())
 	key := fmt.Sprintf("%+v", v)
 	if key == w.lastView {
@@ -456,7 +578,7 @@ func (w *window) refresh() {
 	case !v.Paired:
 		w.visible(false, paired...)
 		w.visible(true, unpaired...)
-		w.fit(false)
+		w.paired, w.dirty = false, true
 		if v.Removed != "" {
 			w.set(idStatus, "Removed from "+v.Removed)
 			w.set(idStatusSub, "The shop's owner removed this computer in Stockpile. It isn't connected and won't print anything.")
@@ -467,7 +589,7 @@ func (w *window) refresh() {
 	default:
 		w.visible(false, unpaired...)
 		w.visible(true, paired...)
-		w.fit(true)
+		w.paired, w.dirty = true, true
 		switch {
 		case v.Paused:
 			dot = DotAmber
@@ -512,7 +634,7 @@ func (w *window) refresh() {
 		}
 		w.list(idJobs, js)
 	}
-	w.set(idFooter, fmt.Sprintf("Version %s · Log folder: %s · What it does and doesn't, and its source: github.com/NerdbucketInc/stockpile-print-helper", w.app.Version, v.LogDir))
+	w.set(idFooter, fmt.Sprintf("Version %s\r\nLog folder: %s\r\nWhat it does and doesn't, and its source: github.com/NerdbucketInc/stockpile-print-helper", w.app.Version, v.LogDir))
 	var d *color.RGBA
 	switch dot {
 	case DotGreen:
@@ -550,7 +672,7 @@ func (w *window) background(step func() func()) {
 	}()
 }
 
-func (w *window) say(text string) { w.set(idMsg, text); w.visible(true, idMsg) }
+func (w *window) say(text string) { w.set(idMsg, text); w.visible(text != "", idMsg) }
 
 func (w *window) command(id int) {
 	ctx := context.Background()
@@ -657,6 +779,9 @@ func wndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 	switch m {
 	case wmCommand:
 		w.command(int(wp & 0xffff))
+		if w.dirty {
+			w.layout()
+		}
 		return 0
 	case wmTimer:
 		w.refresh()
